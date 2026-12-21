@@ -1,0 +1,10 @@
+__pycache__/
+build/
+dist/
+target/
+*.spec
+*.enc
+加密文件/
+.gatekey
+.rdp_profiles
+nul

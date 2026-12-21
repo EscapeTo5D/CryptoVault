@@ -1,0 +1,13 @@
+[package]
+name = "cv_inject"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = "s"
