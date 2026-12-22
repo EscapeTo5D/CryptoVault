@@ -10,11 +10,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-const ELEV_INJECT_MARKER: &[u8] = b"CV-ELEV-INJECT-v1";
-const CRED_CLASS: &str = "Credential Dialog Xaml Host";
-const CRED_UI_QUIET: f64 = 6.0; // 距上次 mstsc 事件超过该秒数才盲打
+mod prompt;
+use prompt::{Prompt, PromptWait};
+
+const ELEV_INJECT_MARKER: &[u8] = b"CV-ELEV-INJECT-v2";
 
 fn temp_dir() -> PathBuf {
     std::env::temp_dir()
@@ -81,6 +82,8 @@ pub fn rdp_connect(ip: &str, username: &str, password: &str, status: Sender<Stri
         return;
     }
 
+    // 在启动前记录已有的系统凭据窗口（包括后台/隐藏窗口），不能借用其他程序的提示框。
+    let existing = Prompt::existing();
     let mut proc = match std::process::Command::new(win::mstsc_exe()).arg(&tmp).spawn() {
         Ok(p) => p,
         Err(e) => {
@@ -99,13 +102,17 @@ pub fn rdp_connect(ip: &str, username: &str, password: &str, status: Sender<Stri
     let mut filled = false;
     let mut injection_attempted = false;
     let mut seen: Vec<String> = vec![];
-    let mut last_event_at = start;
+    let mut wait = existing.map(|windows| PromptWait::new(proc.id(), windows));
+    let mut helper_error = None;
     let mut last_ok_text: Option<String> = None;
 
     while start.elapsed() < timeout && proc.try_wait().map(|t| t.is_none()).unwrap_or(false) {
         let mut dialogs: Vec<HWND> = vec![];
-        for hwnd in win::windows_of_pid(proc.id()) {
+        let windows = win::top_windows(Some(proc.id()), true);
+        let mut uncertain = windows.is_none();
+        for hwnd in windows.into_iter().flatten() {
             let cls = win::class_of(hwnd);
+            uncertain |= cls.is_empty();
             let title = win::title_of(hwnd);
             let key = format!("{}|{}", cls, title);
             if !seen.contains(&key) {
@@ -114,9 +121,9 @@ pub fn rdp_connect(ip: &str, username: &str, password: &str, status: Sender<Stri
             }
             if cls == "#32770" {
                 dialogs.push(hwnd);
-                last_event_at = Instant::now();
             }
         }
+        let has_dialog = !dialogs.is_empty();
         for hwnd in dialogs {
             if win::has_progress(hwnd) {
                 continue;
@@ -152,40 +159,44 @@ pub fn rdp_connect(ip: &str, username: &str, password: &str, status: Sender<Stri
         if filled || injection_attempted {
             break;
         }
-        // Win11 凭据框在安全桌面 + CredentialUIBroker 宿主(UIPI 拦截普通
-        // 进程输入)。策略: mstsc 侧安静数秒后, UAC 拉起提权助手执行注入;
-        // 已提权直接盲打前台。
-        let quiet = last_event_at.elapsed().as_secs_f64() > CRED_UI_QUIET;
-        let waited = clicked_connect || clicked_ok || start.elapsed().as_secs() > 8;
-        if !username.is_empty() && waited && quiet {
-            let fg = win::foreground();
-            let fg_cls = if fg != 0 { win::class_of(fg) } else { "?".into() };
-            note(&mut log, format!("foreground class={} elevated={}", fg_cls, win::is_elevated()));
-            if fg_cls == CRED_CLASS || win::is_elevated() {
-                injection_attempted = true;
-                if win::is_elevated() {
-                    filled = autofill_blind_fg(password, 30.0, true);
-                } else {
-                    elevated_inject(password, &report);
-                    filled = true; // 助手接管, 不再重试
-                }
-                if !filled {
-                    note(&mut log, "blind injection failed".into());
-                }
+        // 按钮点击本身不表示已就绪。对话框消失后必须重新核对归属和稳定时间。
+        let ready = wait.as_mut().and_then(|w| {
+            let fg = if username.is_empty() || uncertain || has_dialog {
+                None
+            } else {
+                Prompt::foreground()
+            };
+            w.observe(start.elapsed(), uncertain || has_dialog, fg)
+        });
+        if let Some(target) = ready {
+            if !matches!(proc.try_wait(), Ok(None)) || start.elapsed() >= timeout {
                 break;
             }
+            note(&mut log, format!(
+                "credential ready elapsed_ms={}", start.elapsed().as_millis()
+            ));
+            injection_attempted = true;
+            if win::is_elevated() {
+                filled = autofill_prompt(password, target);
+            } else {
+                helper_error = elevated_inject(password, target, &report).err();
+                filled = helper_error.is_none();
+            }
+            break;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        if wait.as_ref().is_none_or(|w| w.manual_due(start.elapsed(), clicked_connect))
+            && Prompt::is_showing()
+        {
+            note(&mut log, "unconfirmed credential window; manual entry required".into());
+            break;
+        }
+        std::thread::sleep(prompt::POLL);
     }
 
     // mstsc 自己退出 = 连接没建立(错误框被点掉后 mstsc 即退), 与
     // "还在运行但没等到凭据框"是完全不同的两种结局, 不能都报自动登录。
     let exited = proc.try_wait().map(|t| t.is_some()).unwrap_or(true);
-    if filled {
-        report("已向识别到的密码框发送输入（连接若失败请检查地址/账号）");
-    } else if injection_attempted {
-        report("自动输入未成功，请在远程桌面窗口手动输入");
-    } else if exited {
+    if exited {
         let hint = match &last_ok_text {
             Some(t) if !t.is_empty() => format!("（mstsc 提示：{}）", t),
             _ => String::new(),
@@ -194,8 +205,14 @@ pub fn rdp_connect(ip: &str, username: &str, password: &str, status: Sender<Stri
             "远程桌面进程已退出，连接未建立{}——请检查地址/网络/远程机是否开机",
             hint
         ));
+    } else if filled {
+        report("已向识别到的密码框发送输入（连接若失败请检查地址/账号）");
+    } else if let Some(error) = helper_error {
+        report(&error);
+    } else if injection_attempted {
+        report("自动输入未成功，请在远程桌面窗口手动输入");
     } else {
-        report("未出现密码框——可能已用系统保存的凭据自动登录；若画面黑屏，请点击窗口内并稍候远程端响应");
+        report("未确认可自动填入的密码框，如需密码请在远程桌面窗口手动输入");
     }
     note(&mut log, format!(
         "filled={} exited={} elapsed={:.1}s",
@@ -233,77 +250,44 @@ fn dialog_text(hwnd: HWND) -> String {
     }
 }
 
-/// 已提权进程向系统凭据框盲打: 等前台成为凭据窗并校验宿主后注入。
-///
-/// expected_hwnd 保证注入期间前台一旦变化立即中止, 不把密码打进
-/// 切换进来的其他窗口; 伪造同名窗口类过不了宿主校验。
-pub fn autofill_blind_fg(password: &str, timeout_sec: f64, require_broker: bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec);
-    while Instant::now() < deadline {
-        let fg = win::foreground();
-        if fg != 0 && win::class_of(fg) == CRED_CLASS {
-            if require_broker && !win::is_credential_broker_window(fg) {
-                return false;
-            }
-            if !win::type_text(password, Some(fg)) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            return win::press_enter(Some(fg));
-        }
-        std::thread::sleep(Duration::from_millis(400));
+/// UAC 返回后也只能使用确认过的同一窗口。输入期间每个按键另有前台检查。
+fn autofill_prompt(password: &str, target: Prompt) -> bool {
+    if Prompt::foreground() != Some(target) || !win::type_text(password, Some(target.hwnd)) {
+        return false;
     }
-    false
+    std::thread::sleep(Duration::from_millis(50));
+    Prompt::foreground() == Some(target) && win::press_enter(Some(target.hwnd))
 }
 
-/// 提权注入路径: 回环 socket 一次性令牌交接, UAC 拉起自身的
-/// '--cred-inject' 实例(管理员)执行等待+注入后退出。
-///
-/// 密码不出现在磁盘和命令行; 令牌只在助手进程存活期间有效。
-fn elevated_inject(password: &str, report: &dyn Fn(&str)) {
-    let listener = match TcpListener::bind("127.0.0.1:0") {
-        Ok(l) => l,
-        Err(e) => {
-            report(&format!("准备注入通道失败: {}", e));
-            return;
-        }
-    };
-    let port = match listener.local_addr() {
-        Ok(a) => a.port(),
-        Err(_) => return,
-    };
+/// UAC 拉起当前程序的助手。一次性令牌交接，不在命令行传递密码。
+fn elevated_inject(password: &str, target: Prompt, report: &dyn Fn(&str)) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("准备注入通道失败: {}", e))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let mut token_bytes = [0u8; 24];
-    getrandom::getrandom(&mut token_bytes).expect("系统随机源不可用");
+    getrandom::getrandom(&mut token_bytes).map_err(|e| e.to_string())?;
     let token = b64(&token_bytes);
 
     report("需要管理员权限来自动填入凭据，请在 UAC 弹窗中点「是」…");
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let params = format!("--cred-inject {} {}", port, token);
-    if !win::shell_runas(&exe, &params) {
-        report("未获得管理员权限（UAC 取消），请在凭据框手动输入密码");
-        return;
+    if !win::shell_runas(&exe.to_string_lossy(), &params) {
+        return Err("未获得管理员权限（UAC 取消），请在凭据框手动输入密码".into());
     }
-    let result = serve_inject_handshake(&listener, &token, password, Duration::from_secs(110));
-    if result == b"1" {
-        report("已向系统凭据框发送输入（连接若失败请检查地址/账号）");
-    } else if result == b"0" {
-        report("自动输入未成功，请在远程桌面窗口手动输入");
-    } else {
-        report("提权助手未回报结果（超时或异常退出），未填入请手动输入");
+    let result = serve_inject_handshake(&listener, &token, password, target, Duration::from_secs(110));
+    match result.as_slice() {
+        b"1" => Ok(()),
+        b"0" => Err("自动输入未成功，请在远程桌面窗口手动输入".into()),
+        _ => Err("提权助手未回报结果，请检查远程桌面窗口".into()),
     }
 }
 
-/// 在已监听的回环 socket 上与提权助手完成一次性交接, 返回助手结果字节。
-///
-/// 协议: 助手 connect → 发 token+\\n → 服务端校验后回
-/// [4B 小端长度][marker\\n密码] → 助手注入后回 1 字节结果。
-/// 令牌不符立即断开、不发密码。
-pub fn serve_inject_handshake(
+/// 助手先发送一次性令牌。校验通过才发送长度、版本、原窗口标识和密码。
+fn serve_inject_handshake(
     listener: &TcpListener,
     token: &str,
     password: &str,
+    target: Prompt,
     timeout: Duration,
 ) -> Vec<u8> {
     // 非阻塞 accept + 轮询实现超时(UAC 被晾着也不会卡死调用线程)
@@ -311,7 +295,7 @@ pub fn serve_inject_handshake(
     let deadline = Instant::now() + timeout;
     loop {
         match listener.accept() {
-            Ok((stream, _)) => return handshake_session(stream, token, password),
+            Ok((stream, _)) => return handshake_session(stream, token, password, target),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
                     return vec![];
@@ -323,7 +307,7 @@ pub fn serve_inject_handshake(
     }
 }
 
-fn handshake_session(mut stream: TcpStream, token: &str, password: &str) -> Vec<u8> {
+fn handshake_session(mut stream: TcpStream, token: &str, password: &str, target: Prompt) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut buf = Vec::new();
@@ -346,12 +330,14 @@ fn handshake_session(mut stream: TcpStream, token: &str, password: &str) -> Vec<
             Err(_) => return vec![],
         }
     }
-    let payload = [ELEV_INJECT_MARKER, b"\n", password.as_bytes()].concat();
-    let mut msg = (payload.len() as u32).to_le_bytes().to_vec();
-    msg.extend_from_slice(&payload);
-    if stream.write_all(&msg).is_err() {
+    let Some(payload) = handoff_payload(target, password) else {
+        return vec![];
+    };
+    let len = (payload.len() as u32).to_le_bytes();
+    if stream.write_all(&len).is_err() || stream.write_all(&payload).is_err() {
         return vec![];
     }
+    drop(payload);
     let _ = stream.flush();
     let mut result = [0u8; 1];
     match stream.read(&mut result) {
@@ -360,9 +346,25 @@ fn handshake_session(mut stream: TcpStream, token: &str, password: &str) -> Vec<
     }
 }
 
-/// --cred-inject 入口(提权运行): 读令牌→连接→收密码→等凭据框→盲打→退出。
-///
-/// 密码以零化缓冲持有, 用毕显式清零(process::exit 不跑析构)。
+// 仅序列化窗口信息。密码放在最后，可含换行，直接借用零化缓冲区。
+fn handoff_payload(target: Prompt, password: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let header = serde_json::to_vec(&target).ok()?;
+    let payload = [ELEV_INJECT_MARKER, b"\n", &header, b"\n", password.as_bytes()].concat();
+    Some(Zeroizing::new(payload))
+}
+
+fn read_handoff(payload: &[u8]) -> Option<(Prompt, &str)> {
+    let mut fields = payload.splitn(3, |&b| b == b'\n');
+    if fields.next()? != ELEV_INJECT_MARKER {
+        return None;
+    }
+    let target: Prompt = serde_json::from_slice(fields.next()?).ok()?;
+    target.owner_pid?;
+    let password = std::str::from_utf8(fields.next()?).ok()?;
+    Some((target, password))
+}
+
+/// 提权助手只处理一次请求，返回前清零密码缓冲区。
 pub fn run_cred_inject(port: u16, token: &str) -> i32 {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return 3;
@@ -381,23 +383,20 @@ pub fn run_cred_inject(port: u16, token: &str) -> i32 {
     if len == 0 || len > (1 << 20) {
         return 3;
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = Zeroizing::new(vec![0u8; len]);
     if stream.read_exact(&mut buf).is_err() {
         return 3;
     }
-    let Some(pos) = buf.iter().position(|&b| b == b'\n') else {
+    let Some((target, password)) = read_handoff(&buf) else {
         return 3;
     };
-    if &buf[..pos] != ELEV_INJECT_MARKER {
-        return 3;
+    // UAC 切回桌面时可能暂时没有前台窗口。只等待这个空档，不等待其他窗口让出焦点。
+    let until = Instant::now() + Duration::from_secs(1);
+    while win::foreground() == 0 && Instant::now() < until {
+        std::thread::sleep(prompt::POLL);
     }
-
-    let mut bytes: Vec<u8> = buf[pos + 1..].to_vec();
-    let mut utf16: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
-    bytes.zeroize();
-    let s = Zeroizing::new(String::from_utf16_lossy(&utf16));
-    utf16.zeroize();
-    let ok = autofill_blind_fg(&s, 90.0, true);
+    let ok = autofill_prompt(password, target);
+    drop(buf);
     let _ = stream.write_all(if ok { b"1" } else { b"0" });
     if ok {
         0
@@ -447,6 +446,24 @@ fn chrono_like_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prompt() -> Prompt {
+        Prompt { hwnd: 12, broker_pid: 20, owner_pid: Some(31) }
+    }
+
+    #[test]
+    fn handoff_keeps_the_exact_window_and_rejects_unbound_requests() {
+        let value = "synthetic\n测试";
+        let payload = handoff_payload(prompt(), value).unwrap();
+        let (target, decoded) = read_handoff(&payload).unwrap();
+        assert_eq!(target, prompt());
+        assert_eq!(decoded, value);
+        let unowned = Prompt { owner_pid: None, ..prompt() };
+        assert!(read_handoff(&handoff_payload(unowned, value).unwrap()).is_none());
+        assert!(read_handoff(b"CV-ELEV-INJECT-v1\nsynthetic").is_none());
+        assert!(read_handoff(ELEV_INJECT_MARKER).is_none());
+        assert!(read_handoff(&payload[..payload.len() - 1]).is_none());
+    }
 
     #[test]
     fn rdp_field_rejects_control_chars() {

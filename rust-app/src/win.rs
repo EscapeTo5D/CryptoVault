@@ -360,11 +360,25 @@ extern "system" fn enum_cb(hwnd: HWND, lparam: isize) -> i32 {
 }
 
 pub fn windows_of_pid(pid: u32) -> Vec<HWND> {
-    let mut ctx = EnumCtx { pid: Some(pid), only_visible: true, out: vec![] };
-    unsafe {
-        EnumWindows(enum_cb, &mut ctx as *mut _ as isize);
+    top_windows(Some(pid), true).unwrap_or_default()
+}
+
+pub fn top_windows(pid: Option<u32>, only_visible: bool) -> Option<Vec<HWND>> {
+    let mut ctx = EnumCtx { pid, only_visible, out: vec![] };
+    if unsafe { EnumWindows(enum_cb, &mut ctx as *mut _ as isize) } == 0 {
+        return None;
     }
-    ctx.out
+    Some(ctx.out)
+}
+
+pub fn windows_of_class(class: &str, only_visible: bool) -> Option<Vec<HWND>> {
+    let mut windows = top_windows(None, only_visible)?;
+    // 类名读不到的窗口保守地按可能的同类窗口处理。
+    windows.retain(|&hwnd| {
+        let name = class_of(hwnd);
+        name.is_empty() || name == class
+    });
+    Some(windows)
 }
 
 pub fn children_of(hwnd: HWND) -> Vec<HWND> {
@@ -488,19 +502,30 @@ fn same_path(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-// ---------------------------------------------------------------- 一键关闭远程
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+/// 无所有者或查询失败时，不能证明该凭据窗口属于本次远程连接。
+pub fn root_owner_pid(hwnd: HWND) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER};
+    let root = unsafe { GetAncestor(hwnd as _, GA_ROOTOWNER) } as HWND;
+    if root == hwnd || root == 0 {
+        None
+    } else {
+        window_pid(root)
+    }
+}
 
 /// 确认句柄确由系统自带的 CredentialUIBroker 宿主——窗口类名是进程内
 /// 命名空间, 同用户进程可自注册同名类伪造凭据框钓走盲打的密码。
-pub fn is_credential_broker_window(hwnd: HWND) -> bool {
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid == 0 {
-        return false;
-    }
-    let Some(image) = image_path_of_pid(pid) else { return false };
+pub fn credential_broker_pid(hwnd: HWND) -> Option<u32> {
+    let pid = window_pid(hwnd)?;
+    let image = image_path_of_pid(pid)?;
     let expected = format!(r"{}\System32\CredentialUIBroker.exe", windows_dir());
-    same_path(&image, &expected)
+    same_path(&image, &expected).then_some(pid)
 }
 
 /// 进程完整映像路径(最小权限查询); 打不开(系统进程/权限不足)返回 None。
@@ -522,6 +547,7 @@ fn image_path_of_pid(pid: u32) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------- 一键关闭远程
 #[repr(C)]
 struct ProcessEntry32W {
     dw_size: u32,
