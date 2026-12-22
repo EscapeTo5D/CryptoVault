@@ -4,7 +4,9 @@ dist/
 target/
 *.spec
 *.enc
+*.[Cc][Vv][Kk][Ee][Yy]
 加密文件/
 .gatekey
+.unlock_guard
 .rdp_profiles
 nul

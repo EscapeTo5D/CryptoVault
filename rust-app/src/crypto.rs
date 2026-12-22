@@ -1,88 +1,163 @@
-//! 加密核心: Argon2id 密钥派生 + XSalsa20-Poly1305 认证加密。
-//!
-//! 文件格式与 Python 版逐字节兼容: `[ENC3][盐16B][nonce24B][MAC16B+密文]`
-//! (libsodium secretbox 的密文布局是 MAC 在前, RustCrypto 是密文在前,
-//! 这里做了显式重排)。
-
-use argon2::{Algorithm, Argon2, Params, Version};
+//! 普通模式新写入使用 ENC5 SecretStream，保留旧 Rust、Python 版本的 ENC3 读取。
 use base64::Engine;
-use crypto_secretbox::{Nonce, XSalsa20Poly1305, aead::Aead, KeyInit};
+use libsodium_rs::{crypto_pwhash::argon2id, crypto_secretbox as secretbox};
+use std::{fs::File, path::Path};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod interop;
+mod stream;
+pub use stream::{
+    check_standard_backend, encrypt_file, encrypt_kind, open_file, open_matching_file,
+    restore_file, seal_file_to, verify_matching, OpenedFile, STREAM_MAGIC,
+};
+pub(crate) use stream::{matches_header, HEADER as STREAM_HEADER};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Gate = 1,
+    File = 2,
+    Paste = 3,
+    Profiles = 4,
+}
+
 pub const MAGIC: &[u8; 4] = b"ENC3";
-pub const SALT_SIZE: usize = 16;
-pub const NONCE_SIZE: usize = 24;
-pub const MAC_SIZE: usize = 16;
-/// 与 Python 版 OPSLIMIT_MODERATE/MEMLIMIT_MODERATE 对应: 256 MiB、3 轮、并行度 1
-const ARGON2_M_KIB: u32 = 262144;
-const ARGON2_T: u32 = 3;
+pub const SALT_SIZE: usize = argon2id::SALTBYTES;
+pub const NONCE_SIZE: usize = secretbox::NONCEBYTES;
+pub const MAC_SIZE: usize = secretbox::MACBYTES;
+const PARAMS: usize = SALT_SIZE + NONCE_SIZE;
+const HEADER: usize = MAGIC.len() + PARAMS;
+// 两个普通格式的固定参数，libsodium 的内存单位为字节。
+const ARGON2_MEMORY: usize = 256 * 1024 * 1024;
+const ARGON2_T: u64 = 3;
+
+/// 只用于两次输入或与已解锁会话比对。长度不同会提前返回，等长内容由
+/// sodium_memcmp 比较。解锁本身仍须派生密钥并通过密文认证。
+pub fn passwords_match(a: &str, b: &str) -> bool {
+    libsodium_rs::utils::memcmp(a.as_bytes(), b.as_bytes())
+}
 
 #[derive(Debug)]
-pub struct CryptoError(pub String);
+pub enum CryptoError {
+    Invalid(&'static str),
+    Corrupt,
+    Authentication,
+    Backend(&'static str),
+    Io(std::io::Error),
+}
 
 impl std::fmt::Display for CryptoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(match self {
+            Self::Invalid(msg) | Self::Backend(msg) => msg,
+            Self::Corrupt => "密文格式或完整性异常，请检查文件是否损坏",
+            Self::Authentication => "密码错误或文件已损坏",
+            Self::Io(e) => return e.fmt(f),
+        })
     }
 }
 
-fn derive_key(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let params =
-        Params::new(ARGON2_M_KIB, ARGON2_T, 1, Some(32)).expect("固定的 Argon2id 参数合法");
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = Zeroizing::new([0u8; 32]);
-    argon
-        .hash_password_into(password.as_bytes(), salt, key.as_mut())
-        .expect("Argon2id 派生不会失败(参数已固定)");
-    key
+impl std::error::Error for CryptoError {}
+
+impl From<std::io::Error> for CryptoError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-fn random(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    getrandom::getrandom(&mut buf).expect("系统随机源不可用");
-    buf
+impl From<CryptoError> for String {
+    fn from(e: CryptoError) -> Self {
+        e.to_string()
+    }
 }
 
-/// 明文 → ENC3 密文。
-pub fn encrypt_bytes(plaintext: &[u8], password: &str) -> Vec<u8> {
-    let salt = random(SALT_SIZE);
-    let key = derive_key(password, &salt);
-    let box_ = XSalsa20Poly1305::new_from_slice(key.as_slice()).expect("密钥长度固定 32B");
-    let nonce_bytes = random(NONCE_SIZE);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let sealed = box_
-        .encrypt(nonce, plaintext)
-        .expect("secretbox 加密不会失败");
-    // PyNaCl/libsodium 线格式: nonce || 密文 || MAC(末16B), 与 RustCrypto
-    // 输出的 密文||MAC 一致, 无需重排(已实测两侧互解验证)
-    let mut out = Vec::with_capacity(4 + SALT_SIZE + sealed.len());
+fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    libsodium_rs::ensure_init().map_err(|_| CryptoError::Backend("无法初始化加密库"))?;
+    let bytes = Zeroizing::new(
+        argon2id::pwhash(
+            secretbox::KEYBYTES,
+            password.as_bytes(),
+            salt,
+            ARGON2_T,
+            ARGON2_MEMORY,
+        )
+        .map_err(|_| CryptoError::Backend("密钥派生失败，请检查可用内存后重试"))?,
+    );
+    Ok(bytes)
+}
+
+fn legacy_key(password: &str, salt: &[u8]) -> Result<secretbox::Key, CryptoError> {
+    secretbox::Key::from_bytes(&derive_key(password, salt)?)
+        .map_err(|_| CryptoError::Backend("密钥长度异常"))
+}
+
+#[cfg(test)]
+pub fn legacy_test_blob(plaintext: &[u8], password: &str) -> Vec<u8> {
+    let mut params = [0; PARAMS];
+    getrandom::getrandom(&mut params).unwrap();
+    seal_with_params(plaintext, password, &params).unwrap()
+}
+
+#[cfg(test)]
+fn seal_with_params(
+    plaintext: &[u8],
+    password: &str,
+    params: &[u8; PARAMS],
+) -> Result<Vec<u8>, CryptoError> {
+    let (salt, nonce) = params.split_at(SALT_SIZE);
+    let key = legacy_key(password, salt)?;
+    let nonce = secretbox::Nonce::try_from_slice(nonce)
+        .map_err(|_| CryptoError::Backend("加密参数长度异常"))?;
+    let sealed = secretbox::seal(plaintext, &nonce, &key);
+    let mut out = Vec::with_capacity(HEADER + sealed.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(nonce.as_slice());
+    out.extend_from_slice(params);
     out.extend_from_slice(&sealed);
-    out
+    Ok(out)
 }
 
-/// ENC3 密文 → 明文; 错误密码/篡改/截断/异格式都返回 Err。
+pub fn decrypt_kind(blob: &[u8], password: &str, kind: Kind) -> Result<Vec<u8>, CryptoError> {
+    if blob.starts_with(STREAM_MAGIC) {
+        return stream::decrypt(blob, password, kind);
+    }
+    if blob.len() < HEADER + MAC_SIZE {
+        return Err(CryptoError::Invalid("文件不完整"));
+    }
+    if !blob.starts_with(MAGIC) {
+        return Err(CryptoError::Invalid("不是本工具生成的密文文件"));
+    }
+    let (salt, nonce) = blob[MAGIC.len()..HEADER].split_at(SALT_SIZE);
+    let key = legacy_key(password, salt)?;
+    let nonce = secretbox::Nonce::try_from_slice(nonce)
+        .map_err(|_| CryptoError::Invalid("密文参数长度异常"))?;
+    secretbox::open(&blob[HEADER..], &nonce, &key).map_err(|_| CryptoError::Authentication)
+}
+
+/// 尝试打开混合目录中的普通密文。库错误必须中止操作，不能当成独立密码文件跳过。
+pub fn open_matching(
+    blob: &[u8],
+    password: &str,
+    kind: Kind,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    match decrypt_kind(blob, password, kind) {
+        Ok(data) => Ok(Some(Zeroizing::new(data))),
+        Err(CryptoError::Authentication | CryptoError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+pub fn encrypt_bytes(plain: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+    encrypt_kind(plain, password, Kind::File)
+}
+
+#[cfg(test)]
 pub fn decrypt_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
-    let header = MAGIC.len() + SALT_SIZE;
-    let min = header + NONCE_SIZE + MAC_SIZE;
-    if blob.len() < min {
-        return Err(CryptoError("文件不完整".into()));
-    }
-    if &blob[..4] != MAGIC {
-        return Err(CryptoError("不是本工具生成的密文文件".into()));
-    }
-    let salt = &blob[4..header];
-    let key = derive_key(password, salt);
-    let box_ = XSalsa20Poly1305::new_from_slice(key.as_slice()).expect("密钥长度固定 32B");
-    let nonce = Nonce::from_slice(blob[header..header + NONCE_SIZE].as_ref());
-    box_
-        .decrypt(nonce, blob[header + NONCE_SIZE..].as_ref())
-        .map_err(|_| CryptoError("密码错误或文件已损坏".into()))
+    decrypt_kind(blob, password, Kind::File)
 }
 
-/// ENC3 二进制密文 → 可粘贴的 urlsafe Base64(无填充)。
+/// 二进制密文 → 可粘贴的 urlsafe Base64(无填充)。
 pub fn blob_to_paste(blob: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
 }
@@ -101,43 +176,38 @@ pub fn paste_to_blob(text: &str) -> Result<Vec<u8>, CryptoError> {
                 std_alphabet,
                 "=".repeat((4 - std_alphabet.len() % 4) % 4)
             );
-            base64::engine::general_purpose::STANDARD
-                .decode(std_padded.as_bytes())
+            base64::engine::general_purpose::STANDARD.decode(std_padded.as_bytes())
         })
-        .map_err(|_| CryptoError("这不是有效的 Base64 密文".into()))
+        .map_err(|_| CryptoError::Invalid("这不是有效的 Base64 密文"))
+}
+
+/// 普通模式和增强模式都在目标旁写临时文件，全部校验通过后才发布。
+pub(crate) fn atomic(
+    dst: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().ok_or("无效的目标目录")?)
+        .map_err(|e| e.to_string())?;
+    write(tmp.as_file_mut())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    if replace {
+        tmp.persist(dst)
+    } else {
+        tmp.persist_noclobber(dst)
+    }
+    .map_err(|e| e.error.to_string())?;
+    Ok(())
 }
 
 /// 先写临时文件再原子替换, 失败不留半截文件。
 pub fn write_atomic(dst: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     let dir = dst.parent().unwrap_or(std::path::Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".encvault_{}.tmp", stamp));
-    std::fs::write(&tmp, data)?;
-    let r = std::fs::rename(&tmp, dst);
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
-}
-
-/// 覆写随机数据后删除明文原件。(SSD 因磨损均衡不保证不可恢复)
-pub fn overwrite_delete(path: &std::path::Path) -> std::io::Result<()> {
-    let size = std::fs::metadata(path)?.len();
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-    let mut remaining = size;
-    while remaining > 0 {
-        let n = remaining.min(1 << 20) as usize;
-        let chunk = random(n);
-        f.write_all(&chunk)?;
-        remaining -= n as u64;
-    }
-    f.sync_all()?;
-    drop(f);
-    std::fs::remove_file(path)
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dst).map(|_| ()).map_err(|e| e.error)
 }
 
 #[cfg(test)]
@@ -153,21 +223,64 @@ mod tests {
     const PY_BLOB_HEX_LONG: &str = include_str!("../test-vectors/vector2.hex");
 
     #[test]
+    fn passwords_match_exact_utf8_bytes() {
+        libsodium_rs::ensure_init().unwrap();
+        for pw in ["", "a\0b", "前缀🔑", "\u{feff}e\u{301}"] {
+            assert!(passwords_match(pw, pw));
+        }
+        for (a, b) in [
+            ("same-tail", "Same-tail"),
+            ("same-head0", "same-head1"),
+            ("a\0b", "a\0c"),
+            ("a", "a\0"),
+            ("é", "e\u{301}"),
+            ("钥匙", "钥匙 "),
+        ] {
+            assert!(!passwords_match(a, b));
+        }
+    }
+
+    #[test]
+    fn opens_previous_rust_release_and_reproduces_its_wire_format() {
+        println!("libsodium {}", libsodium_rs::version::version_string());
+        // 换库前由本项目的 crypto_secretbox 0.1.1 生成的合成样本。
+        let blob = hex_decode(include_str!("../test-vectors/legacy-rust-enc3.hex"));
+        let pw = "fixture-旧版";
+        let data = b"legacy Rust ENC3\0\xff";
+        assert_eq!(decrypt_bytes(&blob, pw).unwrap(), data);
+        let params = blob[4..44].try_into().unwrap();
+        assert_eq!(seal_with_params(data, pw, params).unwrap(), blob);
+    }
+
+    #[test]
+    fn rejected_kdf_parameters_are_backend_errors() {
+        // 用无效长度模拟库调用失败，无需耗尽测试机内存。
+        assert!(matches!(
+            derive_key("test", &[]),
+            Err(CryptoError::Backend(_))
+        ));
+    }
+
+    #[test]
     fn roundtrip() {
-        let blob = encrypt_bytes(PT, PW);
-        assert_eq!(&blob[..4], MAGIC);
+        let blob = encrypt_bytes(PT, PW).unwrap();
+        assert_eq!(&blob[..6], b"ENC5\x01\x02");
+        assert_eq!(blob.len(), 54 + PT.len() + 17);
         assert_eq!(decrypt_bytes(&blob, PW).unwrap(), PT);
     }
 
     #[test]
     fn wrong_password_rejected() {
-        let blob = encrypt_bytes(PT, PW);
-        assert!(decrypt_bytes(&blob, "错误密码Bad999").is_err());
+        let blob = encrypt_bytes(PT, PW).unwrap();
+        assert!(matches!(
+            decrypt_bytes(&blob, "错误密码Bad999"),
+            Err(CryptoError::Authentication)
+        ));
     }
 
     #[test]
     fn tamper_and_truncate_rejected() {
-        let blob = encrypt_bytes(PT, PW);
+        let blob = encrypt_bytes(PT, PW).unwrap();
         let mut broken = blob.clone();
         let last = broken.len() - 1;
         broken[last] ^= 0xFF;
@@ -182,7 +295,10 @@ mod tests {
 
     #[test]
     fn salt_is_random() {
-        assert_ne!(encrypt_bytes(PT, PW), encrypt_bytes(PT, PW));
+        let first = encrypt_bytes(PT, PW).unwrap();
+        let second = encrypt_bytes(PT, PW).unwrap();
+        assert_ne!(&first[6..22], &second[6..22]);
+        assert_ne!(&first[22..46], &second[22..46]);
     }
 
     #[test]
@@ -192,12 +308,15 @@ mod tests {
         let empty = hex_decode(PY_BLOB_HEX_EMPTY);
         assert_eq!(decrypt_bytes(&empty, "a").unwrap(), b"");
         let long = hex_decode(PY_BLOB_HEX_LONG);
-        assert_eq!(decrypt_bytes(&long, "ascii-only-12345").unwrap(), vec![b'x'; 1000]);
+        assert_eq!(
+            decrypt_bytes(&long, "ascii-only-12345").unwrap(),
+            vec![b'x'; 1000]
+        );
     }
 
     #[test]
     fn paste_roundtrip() {
-        let blob = encrypt_bytes(PT, PW);
+        let blob = encrypt_bytes(PT, PW).unwrap();
         let code = blob_to_paste(&blob);
         let wrapped: String = code
             .as_bytes()
@@ -208,8 +327,10 @@ mod tests {
         let back = paste_to_blob(&wrapped).unwrap();
         assert_eq!(decrypt_bytes(&back, PW).unwrap(), PT);
         for garbage in ["这不是密文!!", "!!!!!", "a"] {
-            assert!(paste_to_blob(garbage).is_err()
-                || decrypt_bytes(&paste_to_blob(garbage).unwrap(), PW).is_err());
+            assert!(
+                paste_to_blob(garbage).is_err()
+                    || decrypt_bytes(&paste_to_blob(garbage).unwrap(), PW).is_err()
+            );
         }
     }
 

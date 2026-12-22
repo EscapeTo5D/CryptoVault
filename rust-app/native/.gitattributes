@@ -1,0 +1,2 @@
+# Preserve the signed release's exact file bytes, including line endings.
+keepassxc-2.7.9/** -text

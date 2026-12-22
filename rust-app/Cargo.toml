@@ -8,13 +8,27 @@ description = "加密保险箱 — 桌面敏感文件加密工具 (Rust 版)"
 eframe = "0.31"
 egui = "0.31"
 rfd = "0.15"
-argon2 = "0.5"
-crypto_secretbox = "0.1"
+argon2 = { version = "0.5", features = ["zeroize"] }
+blake2 = "0.10"
+tempfile = "3"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Pipes",
+] }
+libsodium-rs = "0.3.3"
 getrandom = "0.2"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+# Independent STREAM BE32 reader for the legacy and current ENC4 wire format.
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc", "stream"] }
 
 [profile.release]
 lto = true

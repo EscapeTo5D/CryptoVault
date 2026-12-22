@@ -1,0 +1,3 @@
+# The signed libsodium MSVC static library uses the static C runtime (/MT).
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]
