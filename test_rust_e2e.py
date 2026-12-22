@@ -181,12 +181,24 @@ def real_click(hwnd, x, y):
             user32.SetCursorPos(old.x, old.y)
 
 
+def check_exe_icon(exe):
+    """桌面快捷方式应能直接从单文件 EXE 提取默认图标。"""
+    extract = ctypes.WinDLL("shell32").ExtractIconExW
+    extract.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.HICON),
+                        ctypes.POINTER(wintypes.HICON), wintypes.UINT]
+    extract.restype = wintypes.UINT
+    icon = wintypes.HICON()
+    assert extract(exe, 0, ctypes.byref(icon), None, 1) == 1 and icon.value, "EXE 缺少快捷方式图标"
+    user32.DestroyIcon(icon)
+
+
 def run_e2e(tmp):
     # 启用每显示器 DPI 感知，避免系统再次虚拟化窗口坐标。
     if hasattr(user32, "SetProcessDpiAwarenessContext"):
         user32.SetProcessDpiAwarenessContext(wintypes.HANDLE(-4))  # PER_MONITOR_AWARE_V2
     exe_copy = os.path.join(tmp, "cryptovault.exe")
     shutil.copy(EXE, exe_copy)
+    check_exe_icon(exe_copy)
     vault = os.path.join(tmp, "加密文件")
     os.makedirs(vault)
 

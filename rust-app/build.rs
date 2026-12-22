@@ -75,6 +75,26 @@ void Kdf::randomizeSeed() { throw std::logic_error("ENC4 supplies its own salt")
     file
 }
 
+// Explorer and shortcuts read the executable's icon resource before any window exists.
+fn embed_icon(out: &Path) {
+    println!("cargo:rerun-if-changed=app.rc");
+    println!("cargo:rerun-if-changed=../icon.ico");
+    let resource = out.join("app.res");
+    let target = env::var("TARGET").unwrap();
+    let status = cc::windows_registry::find(&target, "rc.exe")
+        .expect("Windows SDK resource compiler (rc.exe) not found")
+        .args(["/nologo", "/fo"])
+        .arg(&resource)
+        .arg("app.rc")
+        .status()
+        .expect("Failed to start rc.exe");
+    assert!(status.success(), "Failed to compile app.rc: {status}");
+    println!(
+        "cargo:rustc-link-arg-bin=cryptovault={}",
+        resource.display()
+    );
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/keepassxc-2.7.9");
     println!("cargo:rerun-if-changed=native/composite.cpp");
@@ -94,6 +114,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", lib.display());
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    embed_icon(&out);
     let mut cpp = cc::Build::new();
     cpp.cpp(true)
         .static_crt(true)
