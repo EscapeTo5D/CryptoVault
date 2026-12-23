@@ -207,7 +207,7 @@ impl Gate {
         ctx: &egui::Context,
         note: Option<&str>,
         changing: bool,
-        floating_visible: &mut bool,
+        floating_enabled: &mut bool,
     ) -> (bool, bool, Option<Enrollment>) {
         let mut close = self.config.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -254,9 +254,9 @@ impl Gate {
                             self.focus_unlock();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        let visible = *floating_visible;
-                        floating::toggle(ui, floating_visible, true);
-                        if visible != *floating_visible {
+                        let enabled = *floating_enabled;
+                        floating::toggle(ui, floating_enabled, true);
+                        if enabled != *floating_enabled {
                             self.focus_unlock();
                         }
                     });
@@ -449,7 +449,7 @@ impl VaultApp {
             ctx,
             self.lock_note.as_ref().map(|(s, _)| s.as_str()),
             self.pw_busy.load(Ordering::SeqCst) || self.file_busy.load(Ordering::SeqCst),
-            &mut self.floating.visible,
+            &mut self.floating.enabled,
         );
         if disconnect {
             self.kill_remote();
@@ -522,7 +522,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut gate = Gate::new(GateMode::Unlock);
-        let mut visible = false;
+        let mut enabled = false;
         let mut render = |events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -533,7 +533,7 @@ mod tests {
                 ..Default::default()
             };
             ctx.run(input, |ctx| {
-                let (submit, disconnect, _) = gate.show(ctx, None, false, &mut visible);
+                let (submit, disconnect, _) = gate.show(ctx, None, false, &mut enabled);
                 assert!(!submit && !disconnect);
             })
         };
@@ -559,7 +559,7 @@ mod tests {
                 },
             ]);
         }
-        assert!(visible);
+        assert!(enabled);
         assert!(ctx.memory(|m| m.has_focus(egui::Id::new("unlock_pw"))));
     }
 
@@ -574,9 +574,9 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
             ..Default::default()
         };
-        let mut floating_visible = true;
+        let mut floating_enabled = true;
         let frame = ctx.run(input, |ctx| {
-            gate.show(ctx, None, false, &mut floating_visible);
+            gate.show(ctx, None, false, &mut floating_enabled);
         });
         let text = frame
             .shapes

@@ -28,6 +28,7 @@ use windows_sys::{
 
 const CLASS: *const u16 = w!("CryptoVault.RemoteButton");
 const RESET: usize = 1;
+const POLL_SESSIONS: usize = 2;
 
 pub(super) struct Window {
     pub hwnd: HWND,
@@ -42,6 +43,7 @@ thread_local! {
 struct State {
     ctx: egui::Context,
     events: mpsc::Sender<Event>,
+    has_session: fn() -> bool,
     disconnect: fn() -> u32,
     pos: Cell<Pos>,
     gesture: RefCell<Gesture>,
@@ -68,7 +70,12 @@ fn side(hwnd: HWND) -> i32 {
 }
 
 impl Window {
-    pub fn new(ctx: &egui::Context, saved: Option<Pos>, disconnect: fn() -> u32) -> Option<Self> {
+    pub fn new(
+        ctx: &egui::Context,
+        saved: Option<Pos>,
+        has_session: fn() -> bool,
+        disconnect: fn() -> u32,
+    ) -> Option<Self> {
         static REGISTERED: OnceLock<bool> = OnceLock::new();
         let instance = unsafe { GetModuleHandleW(null()) };
         if !*REGISTERED.get_or_init(|| unsafe {
@@ -107,6 +114,7 @@ impl Window {
         let state = Rc::new(State {
             ctx: ctx.clone(),
             events: tx,
+            has_session,
             disconnect,
             pos: Cell::new(
                 saved.unwrap_or([right - side(hwnd) * 3 / 2, (top + bottom - side(hwnd)) / 2]),
@@ -116,14 +124,13 @@ impl Window {
             result: Cell::new(None),
         });
         let window = Self { hwnd, events };
-        if !state.redraw(hwnd) {
+        // 主窗口最小化时 egui 可能暂停绘制，隐藏的工具窗口仍能处理 WM_TIMER。
+        if unsafe { SetTimer(hwnd, POLL_SESSIONS, 500, None) } == 0 {
             return None;
         }
-        WINDOWS.with(|map| map.borrow_mut().insert(hwnd, state));
-        unsafe {
-            attach_hint(hwnd);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        WINDOWS.with(|map| map.borrow_mut().insert(hwnd, state.clone()));
+        unsafe { attach_hint(hwnd) };
+        state.refresh_visibility(hwnd);
         Some(window)
     }
 }
@@ -180,7 +187,36 @@ impl State {
         paint::render(hwnd, pos, work, size, self.hot.get(), self.result.get())
     }
 
+    fn refresh_visibility(&self, hwnd: HWND) -> bool {
+        let active = (self.has_session)();
+        if active == (unsafe { IsWindowVisible(hwnd) } != 0) {
+            return active;
+        }
+        if active {
+            if self.redraw(hwnd) {
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            }
+        } else {
+            // 自动隐藏只影响当前窗口，不发 Event::Hide，也不改用户保存的开关。
+            self.gesture.borrow_mut().cancel();
+            self.hot.set(false);
+            self.result.set(None);
+            unsafe {
+                KillTimer(hwnd, RESET);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        active
+    }
+
     fn disconnect(&self, hwnd: HWND) {
+        // 用户可能在两次检查之间手动关掉了最后一个远程桌面。
+        if !self.refresh_visibility(hwnd) {
+            return;
+        }
         // 不在最小化的主窗口中排队等待处理，避免恢复窗口时才断开新连接。
         let count = (self.disconnect)();
         self.result.set(Some(count));
@@ -308,6 +344,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_RBUTTONUP => state.menu(hwnd, pointer(hwnd, lp).0),
+        WM_TIMER if wp == POLL_SESSIONS => {
+            state.refresh_visibility(hwnd);
+        }
         WM_TIMER if wp == RESET => {
             KillTimer(hwnd, RESET);
             state.result.set(None);
@@ -333,11 +372,63 @@ mod tests {
     use windows_sys::Win32::Foundation::RECT;
 
     #[test]
+    #[ignore = "使用临时 Win32 窗口模拟会话变化，不连接或关闭真实桌面"]
+    fn floating_tracks_sessions_without_a_vault_repaint() {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let ctx = egui::Context::default();
+        let window = Window::new(
+            &ctx,
+            None,
+            || SESSIONS.load(Ordering::SeqCst) > 0,
+            || SESSIONS.swap(0, Ordering::SeqCst),
+        )
+        .unwrap();
+        let hwnd = window.hwnd;
+        let visible = || unsafe { IsWindowVisible(hwnd) != 0 };
+        assert!(!visible(), "没有远程会话时不应显示悬浮球");
+        let check = |count| {
+            SESSIONS.store(count, Ordering::SeqCst);
+            unsafe { SendMessageW(hwnd, WM_TIMER, POLL_SESSIONS, 0) };
+            assert_eq!(visible(), count > 0);
+        };
+        check(2);
+        check(1);
+        check(0);
+        assert!(window.events.try_recv().is_err(), "自动隐藏不应关闭开关");
+        check(1);
+        let center = side(hwnd) / 2;
+        let point = ((center << 16) | center) as isize;
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, point);
+            SendMessageW(hwnd, WM_TIMER, POLL_SESSIONS, 0);
+        }
+        assert!(matches!(window.events.try_recv(), Ok(Event::Closed(1))));
+        assert!(!visible(), "一键关闭后应自动隐藏");
+        check(1);
+        unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point) };
+        check(0);
+        assert_ne!(unsafe { GetCapture() }, hwnd);
+        check(1);
+        unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        assert!(
+            window.events.try_recv().is_err(),
+            "断开前的按下不能影响新会话"
+        );
+    }
+
+    #[test]
     #[ignore = "使用临时 Win32 窗口和模拟回调，需交互桌面"]
     fn native_click_and_drag_use_a_counter_only() {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let ctx = egui::Context::default();
-        let window = Window::new(&ctx, None, || COUNT.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
+        let window = Window::new(
+            &ctx,
+            None,
+            || true,
+            || COUNT.fetch_add(1, Ordering::SeqCst) + 1,
+        )
+        .unwrap();
         let hwnd = window.hwnd;
         let send = |msg, x: i32, y: i32| unsafe {
             SendMessageW(hwnd, msg, 0, ((y << 16) | i32::from(x as u16)) as isize)

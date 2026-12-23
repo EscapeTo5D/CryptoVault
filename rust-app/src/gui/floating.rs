@@ -18,7 +18,7 @@ pub(super) enum Event {
 }
 
 pub(super) struct Floating {
-    pub visible: bool,
+    pub enabled: bool,
     saved: Preferences,
     file: Option<PathBuf>,
     window: Option<native::Window>,
@@ -32,7 +32,7 @@ impl Floating {
             .map(|dir| dir.join("CryptoVault").join("remote-button.json"));
         let saved = file.as_deref().map(Preferences::read).unwrap_or_default();
         Self {
-            visible: saved.visible,
+            enabled: saved.visible,
             saved,
             file,
             window: None,
@@ -52,22 +52,27 @@ impl Floating {
             for event in window.events.try_iter() {
                 match event {
                     Event::Moved(pos) => prefs.position = Some(pos),
-                    Event::Hide => self.visible = false,
+                    Event::Hide => self.enabled = false,
                     other => events.push(other),
                 }
             }
         }
-        if !self.visible {
+        if !self.enabled {
             self.window = None;
         } else if self.window.is_none() {
-            self.window = native::Window::new(ctx, prefs.position, crate::win::kill_all_mstsc);
+            self.window = native::Window::new(
+                ctx,
+                prefs.position,
+                crate::win::has_mstsc_session,
+                crate::win::kill_all_mstsc,
+            );
             if self.window.is_none() {
-                self.visible = false;
+                self.enabled = false;
                 super::dbg_log("无法创建远程悬浮球");
                 return events;
             }
         }
-        prefs.visible = self.visible;
+        prefs.visible = self.enabled;
         if self.saved != prefs {
             self.saved = prefs;
             if let Some(path) = &self.file {
@@ -80,17 +85,17 @@ impl Floating {
     }
 }
 
-/// 锁定窗口和主界面都能恢复隐藏的悬浮球。
-pub(super) fn toggle(ui: &mut egui::Ui, visible: &mut bool, dark: bool) {
+/// 锁定窗口和主界面共用同一个自动显示开关。
+pub(super) fn toggle(ui: &mut egui::Ui, enabled: &mut bool, dark: bool) {
     use super::theme;
     use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense};
     let (rect, response) = ui.allocate_exact_size(vec2(80., 28.), Sense::click());
     if response.clicked() {
-        *visible = !*visible;
+        *enabled = !*enabled;
         ui.ctx().request_repaint();
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *visible, "悬浮球")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *enabled, "悬浮球")
     });
     let p = ui.painter();
     let fg = if dark { theme::WHITE } else { theme::MUTED };
@@ -118,26 +123,27 @@ pub(super) fn toggle(ui: &mut egui::Ui, visible: &mut bool, dark: bool) {
     p.rect_filled(
         track,
         8,
-        if *visible {
+        if *enabled {
             on
         } else {
             Color32::from_rgb(140, 155, 178)
         },
     );
     p.circle_filled(
-        track.center() + vec2(if *visible { 5.5 } else { -5.5 }, 0.),
+        track.center() + vec2(if *enabled { 5.5 } else { -5.5 }, 0.),
         5.5,
-        if dark && *visible {
+        if dark && *enabled {
             theme::NAVY
         } else {
             theme::WHITE
         },
     );
-    response.on_hover_text("显示桌面悬浮球。单击关闭全部远程桌面，拖动可换位置。");
+    response.on_hover_text("连接远程桌面时自动显示悬浮球，全部断开后自动隐藏。\n单击悬浮球关闭全部远程桌面，拖动可换位置。");
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Preferences {
+    // 沿用旧版配置字段，只保存用户开关，自动显隐不写入偏好。
     visible: bool,
     position: Option<Pos>,
 }

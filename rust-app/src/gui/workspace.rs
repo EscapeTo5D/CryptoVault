@@ -332,7 +332,7 @@ impl VaultApp {
                         );
                         symbol(ui, Icon::Clock, MUTED);
                         divider(ui, LINE);
-                        floating::toggle(ui, &mut self.floating.visible, false);
+                        floating::toggle(ui, &mut self.floating.enabled, false);
                         divider(ui, LINE);
                         let enabled = self.guard.remaining().is_some();
                         let (label, color) = match self.guard {
@@ -828,11 +828,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = VaultApp::new(&ctx, GateMode::Unlock);
         app.gate = None;
-        assert!(app.floating.visible);
+        assert!(app.floating.enabled);
         click_label(&mut app, "悬浮球");
-        assert!(!app.floating.visible);
+        assert!(!app.floating.enabled);
         app.lock_now();
-        assert!(!app.floating.visible);
+        assert!(!app.floating.enabled);
     }
 
     #[test]

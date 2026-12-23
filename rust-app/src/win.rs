@@ -615,6 +615,39 @@ fn filter_mstsc_pids(entries: &[(u32, Option<String>)], expected_exe: &str) -> V
         .collect()
 }
 
+/// 识别当前桌面的远程会话，不读取窗口标题、地址或账号。
+pub fn has_mstsc_session() -> bool {
+    has_session_window(&mstsc_exe())
+}
+
+fn has_session_window(expected_exe: &str) -> bool {
+    use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::FindWindowExW};
+    let mut hwnd = std::ptr::null_mut();
+    loop {
+        hwnd = unsafe {
+            FindWindowExW(
+                std::ptr::null_mut(),
+                hwnd,
+                w!("TscShellContainerClass"),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return false;
+        }
+        // mstsc 启动时可以预先创建隐藏的容器。最小化的会话仍带 WS_VISIBLE。
+        if unsafe { IsWindowVisible(hwnd as HWND) } == 0 {
+            continue;
+        }
+        if window_pid(hwnd as HWND)
+            .and_then(image_path_of_pid)
+            .is_some_and(|path| same_path(&path, expected_exe))
+        {
+            return true;
+        }
+    }
+}
+
 /// 一键关闭远程: 强制结束全部**真实** mstsc.exe——映像路径与
 /// GetWindowsDirectoryW 解析出的 System32\mstsc.exe 完全一致才动手
 /// (同名假程序、路径查不到的不碰), 返回结束的进程数。
@@ -670,6 +703,64 @@ mod tests {
         assert!(parse_probe("").is_none());
         assert!(parse_probe("hello").is_none());
         assert!(parse_probe("644,").is_none());
+    }
+
+    #[test]
+    fn mstsc_session_requires_a_visible_desktop_from_the_expected_exe() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::{
+            core::w,
+            Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*},
+        };
+
+        // 在测试进程内创建屏幕外的空窗口，不启动 mstsc，也不依赖本机是否有连接。
+        let image = image_path_of_pid(std::process::id()).unwrap();
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let name = w!("TscShellContainerClass");
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    hInstance: instance,
+                    lpszClassName: name,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    ..Default::default()
+                }),
+                0
+            );
+            let create = |class| {
+                let h = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class,
+                    null(),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                assert!(!h.is_null());
+                h
+            };
+            let dialog = create(w!("#32770"));
+            let first = create(name);
+            let second = create(name);
+            ShowWindow(dialog, SW_SHOWNOACTIVATE);
+            assert!(!has_session_window(&image), "连接设置和隐藏窗口不算会话");
+            ShowWindow(first, SW_SHOWNOACTIVATE);
+            assert!(has_session_window(&image));
+            assert!(!has_session_window(r"C:\Other\mstsc.exe"));
+            ShowWindow(second, SW_SHOWMINNOACTIVE);
+            DestroyWindow(first);
+            assert!(has_session_window(&image), "另一个窗口最小化时仍算连接");
+            DestroyWindow(second);
+            assert!(!has_session_window(&image));
+            DestroyWindow(dialog);
+            UnregisterClassW(name, instance);
+        }
     }
 
     #[test]
