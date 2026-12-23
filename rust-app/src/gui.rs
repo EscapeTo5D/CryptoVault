@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod files;
+mod floating;
 mod gate;
 mod guard_form;
 mod original;
@@ -208,6 +209,7 @@ pub struct VaultApp {
     session_pw: Option<Zeroizing<String>>,
     key: Option<ActiveKey>,
     session_lock: SessionLock,
+    floating: floating::Floating,
     detect_after_job: bool,
     files: FileList,
     preview: Option<Preview>,
@@ -242,6 +244,7 @@ impl VaultApp {
             session_pw: None,
             key: None,
             session_lock: SessionLock::new(ctx.clone()),
+            floating: floating::Floating::new(),
             detect_after_job: false,
             files: FileList::default(),
             preview: None,
@@ -431,7 +434,7 @@ impl VaultApp {
         if switched || (!self.startup_centered && self.frame_no > 1) {
             let hwnd = win::windows_of_pid(std::process::id())
                 .into_iter()
-                .find(|&h| !win::title_of(h).is_empty());
+                .find(|&h| !self.floating.is_window(h) && !win::title_of(h).is_empty());
             if let Some((l, t, r, b)) = hwnd.and_then(win::monitor_of_window) {
                 let ppp = ctx.pixels_per_point();
                 let monitor = egui::Rect::from_min_max(
@@ -475,7 +478,22 @@ impl eframe::App for VaultApp {
             self.probe(ctx);
         }
         self.frame_no = self.frame_no.wrapping_add(1);
-        if self.session_lock.take_locked() {
+        let mut lock_requested = self.session_lock.take_locked();
+        for event in self.floating.sync(ctx) {
+            match event {
+                floating::Event::Show => {
+                    if let Some(gate) = &mut self.gate {
+                        gate.focus_unlock();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                floating::Event::Lock => lock_requested = true,
+                floating::Event::Closed(n) => self.report_closed(n),
+                _ => {}
+            }
+        }
+        if lock_requested {
             // 使正在计算的开锁结果失效，不能在系统恢复时自动放行。
             if let Some(gate) = &self.gate {
                 let mode = gate.mode;
@@ -854,11 +872,14 @@ impl VaultApp {
     /// 结果进状态栏; 锁定态小窗的按钮也走这里, 那里没有状态栏,
     /// 靠 lock_note 在密码框旁短暂提示。
     fn kill_remote(&mut self) {
-        let n = win::kill_all_mstsc();
+        self.report_closed(win::kill_all_mstsc());
+    }
+
+    fn report_closed(&mut self, n: u32) {
         let msg = if n > 0 {
             format!("已关闭 {} 个远程桌面", n)
         } else {
-            "当前没有正在运行的远程桌面".to_string()
+            "未找到可关闭的远程桌面".to_string()
         };
         self.set_status(msg.clone());
         self.lock_note = Some((msg, Instant::now()));

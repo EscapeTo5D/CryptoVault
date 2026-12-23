@@ -196,11 +196,18 @@ impl Gate {
         self.busy = false;
     }
 
+    pub(super) fn focus_unlock(&mut self) {
+        if matches!(self.mode, GateMode::Unlock | GateMode::Enhanced(_)) {
+            self.focus = true;
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         note: Option<&str>,
         changing: bool,
+        floating_visible: &mut bool,
     ) -> (bool, bool, Option<Enrollment>) {
         let mut close = self.config.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -227,7 +234,7 @@ impl Gate {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let mut drag = ui.max_rect();
-                    drag.max.x -= 40.;
+                    drag.max.x -= 166.;
                     drag.max.y = drag.min.y + 34.;
                     if ui
                         .interact(drag, ui.id().with("drag"), egui::Sense::drag())
@@ -240,6 +247,18 @@ impl Gate {
                         close |= action(ui, Icon::Close, "", Tone::Inverse, [30., 30.])
                             .on_hover_text("退出  Esc")
                             .clicked();
+                        if action(ui, Icon::Minimize, "", Tone::Inverse, [30., 30.])
+                            .on_hover_text("最小化")
+                            .clicked()
+                        {
+                            self.focus_unlock();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        let visible = *floating_visible;
+                        floating::toggle(ui, floating_visible, true);
+                        if visible != *floating_visible {
+                            self.focus_unlock();
+                        }
                     });
                 });
             });
@@ -430,6 +449,7 @@ impl VaultApp {
             ctx,
             self.lock_note.as_ref().map(|(s, _)| s.as_str()),
             self.pw_busy.load(Ordering::SeqCst) || self.file_busy.load(Ordering::SeqCst),
+            &mut self.floating.visible,
         );
         if disconnect {
             self.kill_remote();
@@ -498,6 +518,52 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn restoring_the_floating_button_keeps_unlock_input_ready() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut gate = Gate::new(GateMode::Unlock);
+        let mut visible = false;
+        let mut render = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    GateMode::Unlock.window().1.into(),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let (submit, disconnect, _) = gate.show(ctx, None, false, &mut visible);
+                assert!(!submit && !disconnect);
+            })
+        };
+        let frame = render(vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "悬浮球" => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(visible);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("unlock_pw"))));
+    }
+
+    #[test]
     fn secretstream_label_fits_the_enhanced_unlock_window() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -508,8 +574,9 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
             ..Default::default()
         };
+        let mut floating_visible = true;
         let frame = ctx.run(input, |ctx| {
-            gate.show(ctx, None, false);
+            gate.show(ctx, None, false, &mut floating_visible);
         });
         let text = frame
             .shapes

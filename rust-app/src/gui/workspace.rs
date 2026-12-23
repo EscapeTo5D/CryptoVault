@@ -307,9 +307,9 @@ impl VaultApp {
                             .circle_filled(r.center(), 4., Color32::from_rgb(31, 151, 121));
                     }
                     let room = if self.clip_clear_at.is_some() {
-                        473.
+                        573.
                     } else {
-                        310.
+                        410.
                     };
                     let w = (ui.available_width() - room).max(100.);
                     caption(
@@ -331,6 +331,8 @@ impl VaultApp {
                                 .size(13.),
                         );
                         symbol(ui, Icon::Clock, MUTED);
+                        divider(ui, LINE);
+                        floating::toggle(ui, &mut self.floating.visible, false);
                         divider(ui, LINE);
                         let enabled = self.guard.remaining().is_some();
                         let (label, color) = match self.guard {
@@ -819,6 +821,18 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn floating_button_toggle_is_reachable_at_minimum_width() {
+        let ctx = egui::Context::default();
+        let mut app = VaultApp::new(&ctx, GateMode::Unlock);
+        app.gate = None;
+        assert!(app.floating.visible);
+        click_label(&mut app, "悬浮球");
+        assert!(!app.floating.visible);
+        app.lock_now();
+        assert!(!app.floating.visible);
     }
 
     #[test]

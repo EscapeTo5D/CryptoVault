@@ -118,6 +118,7 @@ pub enum Icon {
     Key,
     Monitor,
     Disconnect,
+    Minimize,
     Close,
     Text,
     Upload,
@@ -179,6 +180,7 @@ pub fn icon(p: &Painter, center: Pos2, glyph: Icon, color: Color32) {
                 line(12., 6.5, 8., 10.5);
             }
         }
+        Icon::Minimize => line(5., 10., 15., 10.),
         Icon::Close => {
             line(5., 5., 15., 15.);
             line(15., 5., 5., 15.);
