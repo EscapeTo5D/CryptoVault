@@ -9,7 +9,7 @@ use std::sync::{mpsc, OnceLock};
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO,
             MONITOR_DEFAULTTONEAREST,
@@ -43,7 +43,7 @@ thread_local! {
 struct State {
     ctx: egui::Context,
     events: mpsc::Sender<Event>,
-    has_session: fn() -> bool,
+    sessions: fn() -> Vec<crate::win::HWND>,
     disconnect: fn() -> u32,
     pos: Cell<Pos>,
     gesture: RefCell<Gesture>,
@@ -73,7 +73,7 @@ impl Window {
     pub fn new(
         ctx: &egui::Context,
         saved: Option<Pos>,
-        has_session: fn() -> bool,
+        sessions: fn() -> Vec<crate::win::HWND>,
         disconnect: fn() -> u32,
     ) -> Option<Self> {
         static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -114,7 +114,7 @@ impl Window {
         let state = Rc::new(State {
             ctx: ctx.clone(),
             events: tx,
-            has_session,
+            sessions,
             disconnect,
             pos: Cell::new(
                 saved.unwrap_or([right - side(hwnd) * 3 / 2, (top + bottom - side(hwnd)) / 2]),
@@ -171,6 +171,37 @@ unsafe fn attach_hint(hwnd: HWND) {
     }
 }
 
+// 全屏 mstsc 也可以置顶。仅在已校验的会话挡住按钮时调整层级，
+// 不抢焦点、不移动位置，也不盖住其他应用的弹窗。
+fn keep_above_sessions(hwnd: HWND, sessions: &[crate::win::HWND]) {
+    let mut rect = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        // 用实际窗口中心，兼容贴边收起的小拉手和不同显示器的缩放。
+        let hit = WindowFromPoint(POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        });
+        if hit.is_null() || hit == hwnd {
+            return;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        if !root.is_null() && sessions.contains(&(root as crate::win::HWND)) {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
 impl State {
     fn send(&self, event: Event) {
         let _ = self.events.send(event);
@@ -188,15 +219,17 @@ impl State {
     }
 
     fn refresh_visibility(&self, hwnd: HWND) -> bool {
-        let active = (self.has_session)();
-        if active == (unsafe { IsWindowVisible(hwnd) } != 0) {
-            return active;
-        }
+        let sessions = (self.sessions)();
+        let active = !sessions.is_empty();
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
         if active {
-            if self.redraw(hwnd) {
+            if !visible && self.redraw(hwnd) {
                 unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
-        } else {
+            if self.gesture.borrow().0.is_none() {
+                keep_above_sessions(hwnd, &sessions);
+            }
+        } else if visible {
             // 自动隐藏只影响当前窗口，不发 Event::Hide，也不改用户保存的开关。
             self.gesture.borrow_mut().cancel();
             self.hot.set(false);
@@ -369,7 +402,68 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    #[ignore = "用临时置顶窗口模拟远程遮挡，不操作真实连接"]
+    fn floating_recovers_only_when_covered_by_a_session() {
+        use std::sync::atomic::AtomicIsize;
+        static SESSION: AtomicIsize = AtomicIsize::new(0);
+        let ctx = egui::Context::default();
+        let window =
+            Window::new(&ctx, None, || vec![SESSION.load(Ordering::SeqCst)], || 0).unwrap();
+        let hwnd = window.hwnd;
+        unsafe {
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut r), 0);
+            let center = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            let overlay = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("BUTTON"),
+                null(),
+                WS_POPUP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!overlay.is_null());
+            let cover = || {
+                assert_ne!(
+                    SetWindowPos(
+                        overlay,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                    ),
+                    0
+                );
+                assert_eq!(WindowFromPoint(center), overlay);
+            };
+            let poll = || SendMessageW(hwnd, WM_TIMER, POLL_SESSIONS, 0);
+            cover();
+            poll();
+            assert_eq!(WindowFromPoint(center), overlay, "不盖住其他应用的弹窗");
+            SESSION.store(overlay as isize, Ordering::SeqCst);
+            for _ in 0..2 {
+                cover();
+                poll();
+                assert_eq!(WindowFromPoint(center), hwnd, "全屏窗口遮挡后应恢复置顶");
+                assert_ne!(GetForegroundWindow(), hwnd);
+            }
+            DestroyWindow(overlay);
+        }
+        assert!(window.events.try_recv().is_err());
+    }
 
     #[test]
     #[ignore = "使用临时 Win32 窗口模拟会话变化，不连接或关闭真实桌面"]
@@ -379,7 +473,7 @@ mod tests {
         let window = Window::new(
             &ctx,
             None,
-            || SESSIONS.load(Ordering::SeqCst) > 0,
+            || vec![1; SESSIONS.load(Ordering::SeqCst) as usize],
             || SESSIONS.swap(0, Ordering::SeqCst),
         )
         .unwrap();
@@ -425,7 +519,7 @@ mod tests {
         let window = Window::new(
             &ctx,
             None,
-            || true,
+            || vec![1],
             || COUNT.fetch_add(1, Ordering::SeqCst) + 1,
         )
         .unwrap();

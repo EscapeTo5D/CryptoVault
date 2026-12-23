@@ -63,7 +63,7 @@ impl Floating {
             self.window = native::Window::new(
                 ctx,
                 prefs.position,
-                crate::win::has_mstsc_session,
+                crate::win::mstsc_windows,
                 crate::win::kill_all_mstsc,
             );
             if self.window.is_none() {

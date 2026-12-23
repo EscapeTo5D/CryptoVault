@@ -615,13 +615,14 @@ fn filter_mstsc_pids(entries: &[(u32, Option<String>)], expected_exe: &str) -> V
         .collect()
 }
 
-/// 识别当前桌面的远程会话，不读取窗口标题、地址或账号。
-pub fn has_mstsc_session() -> bool {
-    has_session_window(&mstsc_exe())
+/// 当前桌面已校验的远程会话窗口，不读取窗口标题、地址或账号。
+pub fn mstsc_windows() -> Vec<HWND> {
+    session_windows(&mstsc_exe())
 }
 
-fn has_session_window(expected_exe: &str) -> bool {
+fn session_windows(expected_exe: &str) -> Vec<HWND> {
     use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::FindWindowExW};
+    let mut sessions = Vec::new();
     let mut hwnd = std::ptr::null_mut();
     loop {
         hwnd = unsafe {
@@ -633,7 +634,7 @@ fn has_session_window(expected_exe: &str) -> bool {
             )
         };
         if hwnd.is_null() {
-            return false;
+            return sessions;
         }
         // mstsc 启动时可以预先创建隐藏的容器。最小化的会话仍带 WS_VISIBLE。
         if unsafe { IsWindowVisible(hwnd as HWND) } == 0 {
@@ -643,7 +644,7 @@ fn has_session_window(expected_exe: &str) -> bool {
             .and_then(image_path_of_pid)
             .is_some_and(|path| same_path(&path, expected_exe))
         {
-            return true;
+            sessions.push(hwnd as HWND);
         }
     }
 }
@@ -749,15 +750,24 @@ mod tests {
             let first = create(name);
             let second = create(name);
             ShowWindow(dialog, SW_SHOWNOACTIVATE);
-            assert!(!has_session_window(&image), "连接设置和隐藏窗口不算会话");
+            assert!(
+                session_windows(&image).is_empty(),
+                "连接设置和隐藏窗口不算会话"
+            );
             ShowWindow(first, SW_SHOWNOACTIVATE);
-            assert!(has_session_window(&image));
-            assert!(!has_session_window(r"C:\Other\mstsc.exe"));
+            assert_eq!(session_windows(&image), [first as HWND]);
+            assert!(session_windows(r"C:\Other\mstsc.exe").is_empty());
             ShowWindow(second, SW_SHOWMINNOACTIVE);
+            let both = session_windows(&image);
+            assert!(both.contains(&(first as HWND)) && both.contains(&(second as HWND)));
             DestroyWindow(first);
-            assert!(has_session_window(&image), "另一个窗口最小化时仍算连接");
+            assert_eq!(
+                session_windows(&image),
+                [second as HWND],
+                "最小化时仍算连接"
+            );
             DestroyWindow(second);
-            assert!(!has_session_window(&image));
+            assert!(session_windows(&image).is_empty());
             DestroyWindow(dialog);
             UnregisterClassW(name, instance);
         }
